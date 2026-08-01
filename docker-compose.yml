@@ -1,0 +1,298 @@
+services:
+  postgres:
+    image: postgres:17.5
+    container_name: payment-processing-ca-lmt-postgres
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_MULTIPLE_DATABASES: ${POSTGRES_DB}::${POSTGRES_USER}::${POSTGRES_PASSWORD}|${POSTGRES_TEST_DB}::${POSTGRES_TEST_USER}::${POSTGRES_TEST_PASSWORD}
+    volumes:
+      - ${POSTGRES_DATA_DIR:-/opt/payment-processing-data/db}:/var/lib/postgresql/data
+      - ${POSTGRES_BACKUPS_DIR:-/opt/payment-processing-data/backups}:/var/lib/postgresql/backups
+      - ./create-multiple-postgresql-databases.sh:/docker-entrypoint-initdb.d/create-multiple-postgresql-databases.sh
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    container_name: payment-processing-ca-lmt-pgbouncer
+    ports:
+      - "${POSTGRES_PORT}:${POSTGRES_PORT}"
+    volumes:
+      - ./src/payment_processing_service/config/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./src/payment_processing_service/config/pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    healthcheck:
+      test: [ 'CMD', 'pg_isready', '-h', 'localhost' ]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:8.0.2-bookworm
+    container_name: payment-processing-ca-lmt-redis
+    ports:
+      - "0.0.0.0:${REDIS_PORT}:${REDIS_PORT}"
+    volumes:
+      - ${REDIS_DATA_DIR:-/opt/payment-processing-data/redis}:/data
+    command: /bin/sh -c "redis-server --requirepass '${REDIS_PASSWORD}'"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 30s
+      retries: 50
+      start_period: 30s
+    restart: always
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: payment-processing-ca-lmt-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-/}
+    ports:
+      - "0.0.0.0:${RABBITMQ_PORT}:${RABBITMQ_PORT}"
+      - "0.0.0.0:${RABBITMQ_MANAGEMENT_PORT}:${RABBITMQ_MANAGEMENT_PORT}"
+    volumes:
+      - ${RABBITMQ_DATA_DIR:-/opt/payment-processing-data/rabbitmq}:/var/lib/rabbitmq/
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 30s
+      timeout: 30s
+      retries: 3
+    restart: always
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.7.0
+    container_name: payment-processing-ca-lmt-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: ${ZOOKEEPER_PORT:-2181}
+      ZOOKEEPER_SERVER_ID: ${ZOOKEEPER_SERVER_ID:-1}
+#      ZOOKEEPER_SERVERS: zookeeper:2888:3888
+    ports:
+      - "${ZOOKEEPER_PORT}:${ZOOKEEPER_PORT}"
+    volumes:
+      - ${ZOOKEEPER_DATA_DIR:-/opt/payment-processing-data/zookeeper}:/var/lib/zookeeper/
+    restart: always
+
+  kafka:
+    image: confluentinc/cp-kafka:7.7.0
+    container_name: payment-processing-ca-lmt-kafka
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:${ZOOKEEPER_PORT}"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:${KAFKA_PORT}"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:${KAFKA_PORT}"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+#      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+#      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+#      KAFKA_LOG4J_LOGGERS: "kafka.controller=INFO,kafka.producer.async.DefaultEventHandler=INFO,state.change.logger=INFO"
+#      KAFKA_AUTHORIZER_CLASS_NAME: kafka.security.authorizer.AclAuthorizer
+#      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
+    ports:
+      - "${KAFKA_PORT}:${KAFKA_PORT}"
+    volumes:
+      - ${KAFKA_DATA_DIR:-/opt/payment-processing-data/kafka}:/var/lib/kafka/
+    depends_on:
+      - zookeeper
+    restart: always
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.76.0
+    container_name: payment-processing-ca-lmt-jaeger
+    ports:
+      - "16686:16686"  # Порт для Jaeger UI
+#      - "14268:14268"  # Порт для приёма spans (можно оставить, если не используете хранилище)
+#      - "4317:4317"   # OpenTelemetry gRPC
+#      - "4318:4318"   # OpenTelemetry HTTP
+      - "9411:9411"  # Порт для совместимости с Zipkin
+    environment:
+      - COLLECTOR_ZIPKIN_HOST_PORT=:9411  # Включение совместимости
+    restart: unless-stopped
+
+  loki:
+#    image: grafana/loki:3.6.13
+    image: grafana/loki:3.4
+    container_name: payment-processing-ca-lmt-loki
+    ports:
+      - "${LOKI_PORT}:${LOKI_PORT}"
+    volumes:
+#      - ${LOKI_DATA_DIR:-/opt/payment-processing-data/loki}:/loki
+      - loki-data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+    restart: always
+
+  promtail:
+#    image: grafana/promtail:3.6.11
+    image: grafana/promtail:3.4
+    container_name: payment-processing-ca-lmt-promtail
+    volumes:
+      - ./src/payment_processing_service/config/grafana/promtail-config.yml:/etc/promtail/config.yml
+      - /var/log:/var/log
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: -config.file=/etc/promtail/config.yml
+    depends_on:
+      - loki
+    restart: always
+
+  prometheus:
+    image: prom/prometheus:v3.13.1
+    container_name: payment-processing-ca-lmt-prometheus
+    ports:
+      - "${PROMETHEUS_PORT}:${PROMETHEUS_PORT}"
+    volumes:
+      - ./src/payment_processing_service/config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./src/payment_processing_service/config/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml
+#      - ${PROMETHEUS_DATA_DIR:-/opt/payment-processing-data/prometheus}:/prometheus
+      - prometheus-data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=30d"
+    restart: always
+
+  alertmanager:
+    image: prom/alertmanager:v0.33.1
+    container_name: payment-processing-ca-lmt-alertmanager
+    ports:
+      - "${ALERTMANAGER_PORT}:${ALERTMANAGER_PORT}"
+#    volumes:
+#      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml
+    restart: always
+
+  tempo:
+    image: grafana/tempo:3.0.1
+    container_name: payment-processing-ca-lmt-tempo
+#    ports:
+#      - "4317:4317" # OTLP gRPC
+#      - "4318:4318" # OTLP HTTP
+    volumes:
+      - ./src/payment_processing_service/config/grafana/tempo-config.yml:/etc/tempo/config.yml
+      - tempo-data:/var/tempo
+    command: [ "-config.file=/etc/tempo/config.yml" ]
+    restart: always
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.120.0
+    container_name: payment-processing-ca-lmt-otel-collector
+    ports:
+      - "4317:4317" # OTLP gRPC
+      - "4318:4318" # OTLP HTTP
+      - "8888:8888" # Collector metrics
+    volumes:
+      - ./src/payment_processing_service/config/opentelemetry/otel-collector-config.yml:/etc/otel/config.yml
+    command: ["--config=/etc/otel/config.yml"]
+    restart: always
+
+  grafana:
+    image: grafana/grafana:11.5
+    container_name: payment-processing-ca-lmt-grafana
+    ports:
+      - "${GRAFANA_PORT}:${GRAFANA_PORT}"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD}
+      GF_FEATURE_TOGGLES_ENABLE: ${GF_FEATURE_TOGGLES_ENABLE}
+    volumes:
+      - ./src/payment_processing_service/config/grafana/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml
+      - grafana-data:/var/grafana
+    restart: always
+
+  wait-for-services:
+    image: atkrad/wait4x
+    container_name: payment-processing-ca-lmt-wait-for-services
+    command: tcp redis:${REDIS_PORT} pgbouncer:${POSTGRES_PORT} rabbitmq:${RABBITMQ_MANAGEMENT_PORT} --timeout 60s --interval 5s --backoff-policy exponential --backoff-exponential-coefficient 2.0 --backoff-exponential-max-interval 120s
+    restart: "no"
+    depends_on:
+      - redis
+      - pgbouncer
+      - rabbitmq
+
+  app-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: payment-processing-backend-ca:latest
+    container_name: payment-processing-ca-lmt-app-backend
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${BACKEND_PORT}:${BACKEND_PORT}"
+    env_file:
+      - ./.env
+    volumes:
+      - .:/app
+    command: /bin/sh -c "uvicorn --host 0.0.0.0 --port ${BACKEND_PORT} --loop uvloop ${BACKEND_CONTAINER_COMMAND} src.payment_processing_service.main:app"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:${BACKEND_PORT}/api/v1/healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      wait-for-services:
+        condition: service_completed_successfully
+
+  app-consumer-rabbit:
+    image: payment-processing-backend-ca:latest
+    container_name: payment-processing-ca-lmt-app-consumer-rabbit
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - ./.env
+    volumes:
+      - ./:/app
+    command: /bin/sh -c "python src/payment_processing_service/presentation/consumers/rabbit.py"
+    restart: always
+    depends_on:
+      wait-for-services:
+        condition: service_completed_successfully
+
+  app-consumer-kafka:
+    image: payment-processing-backend-ca:latest
+    container_name: payment-processing-ca-lmt-app-consumer-kafka
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - ./.env
+    volumes:
+      - ./:/app
+    command: /bin/sh -c "python src/payment_processing_service/presentation/consumers/kafka.py"
+    restart: always
+    depends_on:
+      wait-for-services:
+        condition: service_completed_successfully
+
+volumes:
+  loki-data:
+    driver: local
+    driver_opts:
+      o: bind
+      type: none
+      device: ${LOKI_DATA_DIR:-/opt/payment-processing-data/loki}
+  prometheus-data:
+    driver: local
+    driver_opts:
+      o: bind
+      type: none
+      device: ${PROMETHEUS_DATA_DIR:-/opt/payment-processing-data/prometheus}
+  tempo-data:
+    driver: local
+    driver_opts:
+      o: bind
+      type: none
+      device: ${TEMPO_DATA_DIR:-/opt/payment-processing-data/tempo}
+  grafana-data:
+    driver: local
+    driver_opts:
+      o: bind
+      type: none
+      device: ${GRAFANA_DATA_DIR:-/opt/payment-processing-data/grafana}
